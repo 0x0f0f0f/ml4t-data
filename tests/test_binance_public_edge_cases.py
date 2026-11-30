@@ -7,15 +7,15 @@ difficult to trigger with normal usage.
 import io
 import re
 import zipfile
-from datetime import UTC, datetime
+from datetime import date
 from unittest.mock import MagicMock, patch
 
 import httpx
-import polars as pl
 import pytest
 
 from ml4t.data.core.exceptions import DataValidationError, NetworkError
 from ml4t.data.providers.binance_public import BinancePublicProvider, _failure_reason
+from tests.test_binance_public_provider import FakeArchive
 
 
 class TestMarketValidation:
@@ -185,32 +185,30 @@ class TestDateRangeHandling:
         """Create provider instance."""
         return BinancePublicProvider()
 
-    def test_very_short_range_uses_daily(self, provider):
-        """Test 1-day range uses daily fetch."""
-        mock_df = pl.DataFrame(
-            {
-                "timestamp": [datetime(2024, 1, 1, tzinfo=UTC)],
-                "open": [42000.0],
-                "high": [42500.0],
-                "low": [41800.0],
-                "close": [42300.0],
-                "volume": [100.0],
-            }
+    def test_single_day_in_running_month_reads_its_daily_file(self, provider):
+        """A day of a month without a monthly file is read from its daily file alone."""
+        archive = FakeArchive()
+        archive.add_month("BTCUSDT", "1d", date(2026, 10, 1))
+        for day in range(1, 4):
+            archive.add_day("BTCUSDT", "1d", date(2026, 11, day))
+
+        with patch.object(provider.session, "get", side_effect=archive.get):
+            df = provider._fetch_and_transform_data("BTCUSDT", "2026-11-02", "2026-11-02", "daily")
+
+        assert len(df) == 1
+        assert archive.downloads == [
+            "https://data.binance.vision/data/spot/daily/klines/BTCUSDT/1d/BTCUSDT-1d-2026-11-02.zip"
+        ]
+
+    def test_malformed_listing_raises_validation_error(self, provider):
+        """A listing body that is not XML is reported, not read as an empty archive."""
+        garbage = httpx.Response(
+            200, text="<html>", request=httpx.Request("GET", BinancePublicProvider.LISTING_URL)
         )
 
-        with patch.object(provider, "_fetch_daily_data", return_value=[mock_df]) as mock_daily:
-            with patch.object(provider, "_fetch_monthly_data") as mock_monthly:
-                provider._fetch_and_transform_data("BTCUSDT", "2024-01-01", "2024-01-01", "daily")
-
-        mock_daily.assert_called_once()
-        mock_monthly.assert_not_called()
-
-    def test_exactly_60_days_boundary(self, provider):
-        """Test 60-day boundary for daily/monthly fetch decision."""
-        # The provider decides based on whether range > 60 days
-        # Just verify the provider can be instantiated and has correct thresholds
-        assert provider.market == "spot"
-        assert isinstance(provider.timeout, float)
+        with patch.object(provider.session, "get", return_value=garbage):
+            with pytest.raises(DataValidationError, match="Malformed archive listing"):
+                provider._fetch_and_transform_data("BTCUSDT", "2024-01-01", "2024-01-02", "daily")
 
 
 class TestGetAvailableSymbolsEdgeCases:
@@ -221,26 +219,41 @@ class TestGetAvailableSymbolsEdgeCases:
         """Create provider instance."""
         return BinancePublicProvider()
 
-    def test_search_partial_match(self, provider):
+    @pytest.fixture
+    def archive(self):
+        """Spot archive with three symbol folders."""
+        archive = FakeArchive()
+        for symbol in ("BTCUSDT", "ETHBTC", "BTCBUSD"):
+            archive.add_month(symbol, "1d", date(2024, 1, 1))
+        return archive
+
+    def test_search_partial_match(self, provider, archive):
         """Test partial match search."""
-        symbols = provider.get_available_symbols(search="USD")
+        with patch.object(provider.session, "get", side_effect=archive.get):
+            symbols = provider.get_available_symbols(search="USD")
 
-        # Should match any symbol containing USD
-        assert all("USD" in s for s in symbols)
+        assert symbols == ["BTCBUSD", "BTCUSDT"]
 
-    def test_search_empty_string(self, provider):
+    def test_search_empty_string(self, provider, archive):
         """Test empty search returns all."""
-        symbols = provider.get_available_symbols(search="")
+        with patch.object(provider.session, "get", side_effect=archive.get):
+            symbols = provider.get_available_symbols(search="")
 
-        # Should return non-empty list
-        assert len(symbols) > 0
+        assert symbols == ["BTCBUSD", "BTCUSDT", "ETHBTC"]
 
-    def test_search_special_chars(self, provider):
+    def test_search_special_chars(self, provider, archive):
         """Test search with special characters."""
-        symbols = provider.get_available_symbols(search="$%^")
+        with patch.object(provider.session, "get", side_effect=archive.get):
+            symbols = provider.get_available_symbols(search="$%^")
 
-        # Should return empty (no matches)
         assert symbols == []
+
+    def test_quote_and_search_combine(self, provider, archive):
+        """Quote suffix and search substring filters both apply."""
+        with patch.object(provider.session, "get", side_effect=archive.get):
+            symbols = provider.get_available_symbols(search="btc", quote="BUSD")
+
+        assert symbols == ["BTCBUSD"]
 
 
 class TestSessionConfiguration:
@@ -283,7 +296,7 @@ class TestAsyncDownloadFailuresAreLegible:
     def test_a_whitespace_only_message_does_not_produce_a_dangling_colon(self) -> None:
         assert _failure_reason(RuntimeError("   ")) == "RuntimeError"
 
-    def test_the_daily_async_path_logs_the_file_and_the_reason(self, capsys) -> None:
+    def test_the_async_download_path_logs_the_file_and_the_reason(self, capsys) -> None:
         """The regression: a bare exception used to render as `Failed to download:`."""
         import asyncio
 
@@ -292,97 +305,49 @@ class TestAsyncDownloadFailuresAreLegible:
         async def explode(url: str):
             raise TimeoutError
 
-        async def first_available(**kwargs):
-            return (datetime(2024, 1, 1, tzinfo=UTC), pl.DataFrame())
-
-        with (
-            patch.object(provider, "_download_and_parse_zip_async", side_effect=explode),
-            patch.object(provider, "_find_first_available_date_async", side_effect=first_available),
-        ):
-            with pytest.raises(NetworkError, match="BTCUSDT-1h-2024-01-02.zip: TimeoutError"):
-                asyncio.run(
-                    provider._fetch_daily_data_async(
-                        "BTCUSDT",
-                        "1h",
-                        datetime(2024, 1, 1, tzinfo=UTC),
-                        datetime(2024, 1, 3, tzinfo=UTC),
-                    )
-                )
+        urls = [provider._build_monthly_url("BTCUSDT", "1h", 2024, 1)]
+        with patch.object(provider, "_download_and_parse_zip_async", side_effect=explode):
+            with pytest.raises(NetworkError, match="BTCUSDT-1h-2024-01.zip: TimeoutError"):
+                asyncio.run(provider._download_files_async("BTCUSDT", urls))
 
         # structlog's console renderer colours the fields, so drop the escapes first.
         rendered = re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out)
         assert "Failed to download" in rendered
-        assert "file=BTCUSDT-1h-2024-01-02.zip" in rendered
+        assert "file=BTCUSDT-1h-2024-01.zip" in rendered
         assert "symbol=BTCUSDT" in rendered
         assert "reason=TimeoutError" in rendered
         # The defect: a subject-less, reason-less line.
         assert "Failed to download:" not in rendered
 
 
-class TestFileThatCannotBeDownloaded:
-    """A file that exists but cannot be fetched fails the call instead of leaving a hole."""
+class TestPlannedFileThatCannotBeDownloaded:
+    """The listing showed the file: losing it silently would store a symbol with a hole."""
 
     @pytest.fixture(autouse=True)
     def _no_retry_sleep(self):
         with patch.object(BinancePublicProvider._download_file.retry, "sleep", MagicMock()):
             yield
 
-    @staticmethod
-    def _bars(url: str) -> pl.DataFrame:
-        """One bar at the start of the day or month the file covers."""
-        label = url.removesuffix(".zip").rsplit("-1h-", 1)[1]
-        start = datetime.fromisoformat(label if len(label) == 10 else f"{label}-01")
-        return pl.DataFrame(
-            {
-                "timestamp": [start.replace(tzinfo=UTC)],
-                "open": [1.0],
-                "high": [1.0],
-                "low": [1.0],
-                "close": [1.0],
-                "volume": [1.0],
-            }
-        )
-
-    def test_a_month_that_cannot_be_downloaded_fails_the_call(self) -> None:
+    def test_a_lasting_failure_fails_the_call_after_the_shared_retries(self) -> None:
         provider = BinancePublicProvider()
-        attempts: list[str] = []
+        urls = [provider._build_monthly_url("BTCUSDT", "1h", 2024, 1)]
+        timeout = httpx.ReadTimeout("The read operation timed out")
 
-        def download(url: str) -> pl.DataFrame:
-            attempts.append(url)
-            if url.endswith("-2024-02.zip"):
-                raise httpx.ReadTimeout("The read operation timed out")
-            return self._bars(url)
+        with patch.object(provider, "_download_and_parse_zip", side_effect=timeout) as download:
+            with pytest.raises(NetworkError, match="BTCUSDT-1h-2024-01.zip: ReadTimeout"):
+                provider._download_files("BTCUSDT", urls)
 
-        with patch.object(provider, "_download_and_parse_zip", side_effect=download):
-            with pytest.raises(NetworkError, match="BTCUSDT-1h-2024-02.zip: ReadTimeout"):
-                provider._fetch_and_transform_data("BTCUSDT", "2024-01-01", "2024-03-31", "hourly")
-
-        assert sum(url.endswith("-2024-02.zip") for url in attempts) == 3
-
-    def test_a_day_that_cannot_be_downloaded_fails_the_call(self) -> None:
-        provider = BinancePublicProvider()
-
-        def download(url: str) -> pl.DataFrame:
-            if url.endswith("-2024-01-03.zip"):
-                raise httpx.ConnectError("Connection reset by peer")
-            return self._bars(url)
-
-        with patch.object(provider, "_download_and_parse_zip", side_effect=download):
-            with pytest.raises(NetworkError, match="BTCUSDT-1h-2024-01-03.zip: ConnectError"):
-                provider._fetch_and_transform_data("BTCUSDT", "2024-01-01", "2024-01-05", "hourly")
+        assert download.call_count == 3
 
     def test_a_passing_failure_is_retried_and_the_file_kept(self) -> None:
+        import polars as pl
+
         provider = BinancePublicProvider()
-        failures = iter([httpx.ReadTimeout("The read operation timed out")])
+        urls = [provider._build_monthly_url("BTCUSDT", "1h", 2024, 1)]
+        bars = pl.DataFrame({"open_time": [1704067200000]})
+        answers = [httpx.ReadTimeout("The read operation timed out"), bars]
 
-        def download(url: str) -> pl.DataFrame:
-            if url.endswith("-2024-02.zip") and (error := next(failures, None)) is not None:
-                raise error
-            return self._bars(url)
+        with patch.object(provider, "_download_and_parse_zip", side_effect=answers):
+            frames = provider._download_files("BTCUSDT", urls)
 
-        with patch.object(provider, "_download_and_parse_zip", side_effect=download):
-            df = provider._fetch_and_transform_data("BTCUSDT", "2024-01-01", "2024-03-31", "hourly")
-
-        assert df["timestamp"].to_list() == [
-            datetime(2024, month, 1, tzinfo=UTC) for month in (1, 2, 3)
-        ]
+        assert len(frames) == 1

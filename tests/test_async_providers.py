@@ -109,7 +109,7 @@ class TestBinancePublicProviderAsync:
         await provider.close_async()
 
     @pytest.mark.asyncio
-    async def test_fetch_daily_data_async_concurrent(self, sample_ohlcv_data):
+    async def test_download_files_async_concurrent(self, sample_ohlcv_data):
         """Test that async fetching happens concurrently."""
         provider = BinancePublicProvider()
 
@@ -126,10 +126,11 @@ class TestBinancePublicProviderAsync:
             "_download_and_parse_zip_async",
             side_effect=mock_download,
         ):
-            start_dt = datetime(2024, 1, 1)
-            end_dt = datetime(2024, 1, 5)  # 5 days
+            urls = [
+                provider._build_url("BTCUSDT", "1d", datetime(2024, 1, day)) for day in range(1, 6)
+            ]
 
-            results = await provider._fetch_daily_data_async("BTCUSDT", "1d", start_dt, end_dt)
+            results = await provider._download_files_async("BTCUSDT", urls)
 
             # Should have 5 results
             assert len(results) == 5
@@ -142,32 +143,7 @@ class TestBinancePublicProviderAsync:
         await provider.close_async()
 
     @pytest.mark.asyncio
-    async def test_fetch_daily_data_async_skips_pre_listing_gap(self, sample_ohlcv_data):
-        """Test async daily fetch avoids downloading every pre-listing day."""
-        provider = BinancePublicProvider()
-        start_dt = datetime(2024, 1, 1)
-        end_dt = datetime(2024, 3, 31)
-        listing_date = datetime(2024, 3, 1)
-        call_count = 0
-
-        async def mock_download(url: str):
-            nonlocal call_count
-            call_count += 1
-            date_str = url.removesuffix(".zip").rsplit("-", 3)[-3:]
-            file_date = datetime.strptime("-".join(date_str), "%Y-%m-%d")
-            if file_date >= listing_date:
-                return sample_ohlcv_data
-            return None
-
-        with patch.object(provider, "_download_and_parse_zip_async", side_effect=mock_download):
-            results = await provider._fetch_daily_data_async("APTUSDT", "1d", start_dt, end_dt)
-
-        assert len(results) == 31
-        assert call_count < 60
-        await provider.close_async()
-
-    @pytest.mark.asyncio
-    async def test_fetch_daily_data_async_does_not_swallow_base_exception(self, sample_ohlcv_data):
+    async def test_download_files_async_does_not_swallow_base_exception(self, sample_ohlcv_data):
         """Cancellation-class failures propagate after sibling downloads stop."""
 
         class WorkerStopped(BaseException):
@@ -198,11 +174,10 @@ class TestBinancePublicProviderAsync:
                 cancelled_calls.add(call_id)
                 raise
 
+        urls = [provider._build_url("BTCUSDT", "1d", datetime(2024, 1, day)) for day in range(1, 7)]
         with patch.object(provider, "_download_and_parse_zip_async", side_effect=mock_download):
             with pytest.raises(WorkerStopped, match="stopped"):
-                await provider._fetch_daily_data_async(
-                    "BTCUSDT", "1d", datetime(2024, 1, 1), datetime(2024, 1, 6)
-                )
+                await provider._download_files_async("BTCUSDT", urls)
 
         assert active_calls == {1, 2, 3, 4, 5}
         assert cancelled_calls == {1, 3, 4, 5}

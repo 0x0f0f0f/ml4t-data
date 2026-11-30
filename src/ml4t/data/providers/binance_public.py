@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import io
 import zipfile
-from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime, timedelta
+from collections.abc import Awaitable, Callable, Iterator
+from datetime import UTC, date, datetime, timedelta
 from typing import ClassVar
+from xml.etree import ElementTree
 
 import httpx
 import polars as pl
@@ -17,6 +18,9 @@ from ml4t.data.core.exceptions import DataValidationError, NetworkError, SymbolN
 from ml4t.data.providers.base import BaseProvider, provider_retry
 
 logger = structlog.get_logger()
+
+# XML namespace of S3 bucket listing elements.
+_S3 = "{http://s3.amazonaws.com/doc/2006-03-01/}"
 
 
 async def _gather_or_cancel[ResultT](awaitables: list[Awaitable[ResultT]]) -> list[ResultT]:
@@ -59,8 +63,11 @@ class BinancePublicProvider(BaseProvider):
     - Daily and monthly aggregated files
 
     Data Structure:
-    - Spot: /data/spot/daily/klines/{symbol}/{interval}/
-    - Futures: /data/futures/um/daily/klines/{symbol}/{interval}/
+    - Spot: /data/spot/{daily,monthly}/klines/{symbol}/{interval}/
+    - Futures: /data/futures/um/{daily,monthly}/klines/{symbol}/{interval}/
+
+    OHLCV fetches read the bucket listing first and download only files that exist:
+    monthly files for the months that have one, daily files for the remaining days.
 
     Example:
         >>> provider = BinancePublicProvider(market="spot")
@@ -68,6 +75,8 @@ class BinancePublicProvider(BaseProvider):
     """
 
     BASE_URL = "https://data.binance.vision/data"
+    # S3 endpoint of the same bucket; it answers list-type=2 listing requests.
+    LISTING_URL = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
 
     # Map internal frequencies to Binance intervals
     INTERVAL_MAP: ClassVar[dict[str, str]] = {
@@ -160,6 +169,11 @@ class BinancePublicProvider(BaseProvider):
     def _expected_ohlcv_symbol(self, symbol: str) -> str:
         """Return the exchange symbol emitted by OHLCV transformations."""
         return self._normalize_symbol(symbol)
+
+    def _archive_prefix(self, cadence: str) -> str:
+        """Return the bucket key prefix of this market's kline folders for one file cadence."""
+        root = "spot" if self.market == "spot" else "futures/um"
+        return f"data/{root}/{cadence}/klines/"
 
     def _build_url(self, symbol: str, interval: str, date: datetime) -> str:
         """Build download URL for a specific date.
@@ -322,7 +336,7 @@ class BinancePublicProvider(BaseProvider):
     ) -> pl.DataFrame:
         """Fetch and transform OHLCV data from Binance Public Data.
 
-        Downloads daily ZIP files for the date range and concatenates them.
+        Plans the archive files from the bucket listing, downloads them and concatenates them.
 
         Args:
             symbol: Cryptocurrency symbol
@@ -331,7 +345,12 @@ class BinancePublicProvider(BaseProvider):
             frequency: Data frequency
 
         Returns:
-            Polars DataFrame with OHLCV data in standardized schema
+            Polars DataFrame with OHLCV data in standardized schema; empty when the symbol's
+            files all lie outside the requested range
+
+        Raises:
+            SymbolNotFoundError: The archive holds no kline file for the symbol and interval.
+            NetworkError: The bucket listing request failed.
         """
         # Parse dates
         start_dt = datetime.strptime(start, "%Y-%m-%d").replace(tzinfo=UTC)
@@ -359,17 +378,8 @@ class BinancePublicProvider(BaseProvider):
             end=end,
         )
 
-        # Determine download strategy
-        days_requested = (end_dt - start_dt).days + 1
-
-        all_data: list[pl.DataFrame] = []
-
-        if days_requested > 60:
-            # Use monthly files for efficiency
-            all_data = self._fetch_monthly_data(symbol, interval, start_dt, end_dt)
-        else:
-            # Use daily files for shorter ranges
-            all_data = self._fetch_daily_data(symbol, interval, start_dt, end_dt)
+        urls = self._kline_file_urls(symbol, interval, start_dt, end_dt)
+        all_data = self._download_files(symbol, urls)
 
         if not all_data:
             logger.info(f"No data found for {symbol} in requested range")
@@ -438,119 +448,133 @@ class BinancePublicProvider(BaseProvider):
 
         return first_available
 
-    def _fetch_daily_data(
-        self, symbol: str, interval: str, start_dt: datetime, end_dt: datetime
-    ) -> list[pl.DataFrame]:
-        """Fetch data using daily files.
+    def _list_archive(
+        self, prefix: str, start_after: str | None = None
+    ) -> Iterator[tuple[list[str], list[str]]]:
+        """Yield the object keys and sub-folder prefixes of each listing page under ``prefix``.
 
-        Args:
-            symbol: Normalized symbol
-            interval: Binance interval
-            start_dt: Start datetime
-            end_dt: End datetime
-
-        Returns:
-            List of DataFrames
+        The bucket answers S3 ``list-type=2`` requests with at most 1,000 entries per page and
+        a continuation token for the next page. ``start_after`` skips keys that sort at or
+        before it. Requests go through the shared ``_request``, so a failed listing raises
+        ``NetworkError``.
         """
-        first_available = self._find_first_available_date(
-            start_dt=start_dt,
-            end_dt=end_dt,
-            build_url=lambda date: self._build_url(symbol, interval, date),
-            download=self._download_and_parse_zip,
-        )
+        params = {"list-type": "2", "delimiter": "/", "prefix": prefix}
+        if start_after is not None:
+            params["start-after"] = start_after
+        while True:
+            response = self._request(
+                self.LISTING_URL, resource=f"archive listing {prefix}", params=params
+            )
+            try:
+                page = ElementTree.fromstring(response.content)
+            except ElementTree.ParseError as err:
+                raise DataValidationError(
+                    provider=self.name, message=f"Malformed archive listing for {prefix}"
+                ) from err
+            yield (
+                [key.text or "" for key in page.iterfind(f"{_S3}Contents/{_S3}Key")],
+                [folder.text or "" for folder in page.iterfind(f"{_S3}CommonPrefixes/{_S3}Prefix")],
+            )
+            token = page.findtext(f"{_S3}NextContinuationToken")
+            if page.findtext(f"{_S3}IsTruncated") != "true" or not token:
+                return
+            params["continuation-token"] = token
 
-        if first_available is None:
-            return []
+    @staticmethod
+    def _file_dates(keys: list[str], key_prefix: str, date_format: str) -> list[date]:
+        """Return the dates named by the ``.zip`` keys under ``key_prefix``.
 
-        first_date, first_df = first_available
-        all_data: list[pl.DataFrame] = [first_df]
-        current_date = first_date + timedelta(days=1)
-        not_found_count = 0
+        Checksum files and keys whose name does not parse with ``date_format`` are skipped.
+        """
+        dates: list[date] = []
+        for key in keys:
+            if key.startswith(key_prefix) and key.endswith(".zip"):
+                try:
+                    dates.append(datetime.strptime(key[len(key_prefix) : -4], date_format).date())
+                except ValueError:
+                    continue
+        return dates
 
-        while current_date <= end_dt:
-            url = self._build_url(symbol, interval, current_date)
-            df = self._download_file(symbol, url)
-            if df is not None and not df.is_empty():
-                all_data.append(df)
-                not_found_count = 0
+    def _kline_file_urls(
+        self, symbol: str, interval: str, start_dt: datetime, end_dt: datetime
+    ) -> list[str]:
+        """Return the URLs of the archive files that cover the requested days.
+
+        One listing of the symbol's monthly folder says which months have a file; those
+        months are read from monthly files. Each run of consecutive days left uncovered
+        (before the first monthly file, a month the archive skipped, the running month)
+        costs one listing of the daily folder starting at its first day, so only daily
+        files that exist are requested.
+
+        Raises:
+            SymbolNotFoundError: The archive holds no kline file for the symbol and interval.
+        """
+        name = f"{symbol}-{interval}-"
+        monthly_prefix = f"{self._archive_prefix('monthly')}{symbol}/{interval}/"
+        daily_prefix = f"{self._archive_prefix('daily')}{symbol}/{interval}/"
+
+        months = {
+            month
+            for keys, _ in self._list_archive(monthly_prefix)
+            for month in self._file_dates(keys, monthly_prefix + name, "%Y-%m")
+        }
+
+        first_day, last_day = start_dt.date(), end_dt.date()
+        urls: list[str] = []
+        uncovered: list[tuple[date, date]] = []
+        month = first_day.replace(day=1)
+        while month <= last_day:
+            next_month = (month + timedelta(days=32)).replace(day=1)
+            if month in months:
+                urls.append(self._build_monthly_url(symbol, interval, month.year, month.month))
             else:
-                not_found_count += 1
-                if not_found_count > 7:
+                run_start = max(month, first_day)
+                run_end = min(next_month - timedelta(days=1), last_day)
+                if uncovered and uncovered[-1][1] + timedelta(days=1) == run_start:
+                    uncovered[-1] = (uncovered[-1][0], run_end)
+                else:
+                    uncovered.append((run_start, run_end))
+            month = next_month
+
+        daily_files_seen = False
+        for run_start, run_end in uncovered:
+            # A key "<name>YYYY-MM-DD.zip" sorts after its own prefix "<name>YYYY-MM-DD".
+            start_after = f"{daily_prefix}{name}{run_start.isoformat()}"
+            for keys, _ in self._list_archive(daily_prefix, start_after=start_after):
+                days = self._file_dates(keys, daily_prefix + name, "%Y-%m-%d")
+                daily_files_seen = daily_files_seen or bool(days)
+                urls.extend(
+                    self._build_url(symbol, interval, datetime(d.year, d.month, d.day, tzinfo=UTC))
+                    for d in days
+                    if d <= run_end
+                )
+                if days and days[-1] > run_end:
                     break
 
-            current_date += timedelta(days=1)
+        if not months and not daily_files_seen:
+            # The daily listings above started inside the requested range; daily files
+            # before it still prove the symbol exists.
+            first_page, _ = next(self._list_archive(daily_prefix))
+            if not self._file_dates(first_page, daily_prefix + name, "%Y-%m-%d"):
+                raise SymbolNotFoundError(self.name, symbol)
 
-            # Rate limit between requests
-            if current_date <= end_dt:
-                self._acquire_rate_limit()
-
-        return all_data
-
-    def _fetch_monthly_data(
-        self, symbol: str, interval: str, start_dt: datetime, end_dt: datetime
-    ) -> list[pl.DataFrame]:
-        """Fetch data using monthly files for efficiency.
-
-        Args:
-            symbol: Normalized symbol
-            interval: Binance interval
-            start_dt: Start datetime
-            end_dt: End datetime
-
-        Returns:
-            List of DataFrames
-        """
-        all_data: list[pl.DataFrame] = []
-
-        # Generate list of months to download
-        current = start_dt.replace(day=1)
-        months: list[tuple[int, int]] = []
-
-        while current <= end_dt:
-            months.append((current.year, current.month))
-            # Move to next month
-            if current.month == 12:
-                current = current.replace(year=current.year + 1, month=1)
-            else:
-                current = current.replace(month=current.month + 1)
-
-        not_found_count = 0
-
-        for year, month in months:
-            url = self._build_monthly_url(symbol, interval, year, month)
-
-            df = self._download_file(symbol, url)
-            if df is not None and not df.is_empty():
-                all_data.append(df)
-                not_found_count = 0
-            else:
-                not_found_count += 1
-                # Fall back to daily files for this month
-                month_start = datetime(year, month, 1, tzinfo=UTC)
-                if month == 12:
-                    month_end = datetime(year + 1, 1, 1, tzinfo=UTC) - timedelta(days=1)
-                else:
-                    month_end = datetime(year, month + 1, 1, tzinfo=UTC) - timedelta(days=1)
-
-                # Clip to requested range
-                fetch_start = max(month_start, start_dt)
-                fetch_end = min(month_end, end_dt)
-
-                daily_data = self._fetch_daily_data(symbol, interval, fetch_start, fetch_end)
-                all_data.extend(daily_data)
-
-            # Rate limit between requests
-            self._acquire_rate_limit()
-
-        return all_data
+        logger.info(
+            "Planned archive files from bucket listing",
+            symbol=symbol,
+            interval=interval,
+            monthly_files=sum(1 for url in urls if "/monthly/" in url),
+            daily_files=sum(1 for url in urls if "/daily/" in url),
+        )
+        return urls
 
     @provider_retry
     def _download_file(self, symbol: str, url: str) -> pl.DataFrame | None:
-        """Download one archive file under the shared retry policy.
+        """Download one planned archive file under the shared retry policy.
 
-        A file that does not exist (HTTP 404) is ``None``. Any other failure is an error:
-        skipping the file would hand back the symbol with a hole nobody asked about.
+        The listing showed the file, so a download that still fails is an error: skipping it
+        would hand back the symbol with a hole nobody asked about.
         """
+        self._acquire_rate_limit()
         try:
             return self._download_and_parse_zip(url)
         except Exception as exc:
@@ -559,6 +583,11 @@ class BinancePublicProvider(BaseProvider):
             raise NetworkError(
                 provider=self.name, message=f"Failed to download {file}: {reason}"
             ) from exc
+
+    def _download_files(self, symbol: str, urls: list[str]) -> list[pl.DataFrame]:
+        """Download the planned archive files in order; one that cannot be fetched fails the call."""
+        frames = (self._download_file(symbol, url) for url in urls)
+        return [df for df in frames if df is not None and not df.is_empty()]
 
     def fetch_metrics(
         self,
@@ -1199,47 +1228,35 @@ class BinancePublicProvider(BaseProvider):
             },
         )
 
-    def get_available_symbols(self, search: str | None = None) -> list[str]:
-        """Get list of available symbols.
+    def get_available_symbols(
+        self, search: str | None = None, quote: str | None = None
+    ) -> list[str]:
+        """Return every symbol folder the archive holds for this market, delisted pairs included.
 
-        Note: This is a convenience method. For the full list, see:
-        https://data.binance.vision/data/spot/daily/klines/
+        Reads the monthly and the daily kline folder listings: the monthly one keeps pairs
+        delisted before daily files began, the daily one holds pairs listed this month.
 
         Args:
-            search: Optional search term to filter symbols
+            search: Optional case-insensitive substring filter
+            quote: Optional quote-currency suffix filter, e.g. ``"USDT"``
 
         Returns:
-            List of common trading pairs
+            Sorted symbol names
+
+        Raises:
+            NetworkError: A bucket listing request failed.
         """
-        # Common trading pairs - not exhaustive
-        common_pairs = [
-            "BTCUSDT",
-            "ETHUSDT",
-            "BNBUSDT",
-            "SOLUSDT",
-            "XRPUSDT",
-            "DOGEUSDT",
-            "ADAUSDT",
-            "AVAXUSDT",
-            "DOTUSDT",
-            "MATICUSDT",
-            "LINKUSDT",
-            "LTCUSDT",
-            "ATOMUSDT",
-            "UNIUSDT",
-            "ETCUSDT",
-            "XLMUSDT",
-            "FILUSDT",
-            "AAVEUSDT",
-            "SANDUSDT",
-            "MANAUSDT",
-        ]
+        symbols: set[str] = set()
+        for cadence in ("monthly", "daily"):
+            prefix = self._archive_prefix(cadence)
+            for _, folders in self._list_archive(prefix):
+                symbols.update(folder.removeprefix(prefix).rstrip("/") for folder in folders)
 
+        if quote:
+            symbols = {s for s in symbols if s.endswith(quote.upper())}
         if search:
-            search = search.upper()
-            return [s for s in common_pairs if search in s]
-
-        return common_pairs
+            symbols = {s for s in symbols if search.upper() in s}
+        return sorted(symbols)
 
     # ===== Async Support =====
 
@@ -1347,78 +1364,16 @@ class BinancePublicProvider(BaseProvider):
                 return None
             raise
 
-    async def _find_first_available_date_async(
-        self,
-        start_dt: datetime,
-        end_dt: datetime,
-        build_url: Callable[[datetime], str],
-        download: Callable[[str], Awaitable[pl.DataFrame | None]],
-    ) -> tuple[datetime, pl.DataFrame] | None:
-        """Async version: find the first available date with probe and binary search."""
-        probe_end = min(end_dt, start_dt + timedelta(days=self.LISTING_PROBE_DAYS - 1))
-        current = start_dt
-
-        while current <= probe_end:
-            df = await download(build_url(current))
-            if df is not None and not df.is_empty():
-                return current, df
-            current += timedelta(days=1)
-
-        low = probe_end + timedelta(days=1)
-        high = end_dt
-        first_available: tuple[datetime, pl.DataFrame] | None = None
-
-        while low <= high:
-            mid = low + timedelta(days=(high - low).days // 2)
-            df = await download(build_url(mid))
-
-            if df is not None and not df.is_empty():
-                first_available = (mid, df)
-                high = mid - timedelta(days=1)
-            else:
-                low = mid + timedelta(days=1)
-
-        if first_available is not None and first_available[0] > start_dt:
-            logger.info(
-                "Resolved listing date window (async)",
-                requested_start=start_dt.strftime("%Y-%m-%d"),
-                first_available=first_available[0].strftime("%Y-%m-%d"),
-            )
-
-        return first_available
-
-    async def _fetch_daily_data_async(
-        self, symbol: str, interval: str, start_dt: datetime, end_dt: datetime
-    ) -> list[pl.DataFrame]:
-        """Async version: Fetch data using daily files concurrently.
+    async def _download_files_async(self, symbol: str, urls: list[str]) -> list[pl.DataFrame]:
+        """Download the planned archive files concurrently; one that cannot be fetched fails the call.
 
         Args:
-            symbol: Normalized symbol
-            interval: Binance interval
-            start_dt: Start datetime
-            end_dt: End datetime
+            symbol: Normalized symbol, for log context
+            urls: Archive file URLs from ``_kline_file_urls``
 
         Returns:
-            List of DataFrames
+            Parsed DataFrames in ``urls`` order
         """
-        first_available = await self._find_first_available_date_async(
-            start_dt=start_dt,
-            end_dt=end_dt,
-            build_url=lambda date: self._build_url(symbol, interval, date),
-            download=self._download_and_parse_zip_async,
-        )
-
-        if first_available is None:
-            return []
-
-        first_date, first_df = first_available
-        urls: list[str] = []
-        current_date = first_date + timedelta(days=1)
-        while current_date <= end_dt:
-            urls.append(self._build_url(symbol, interval, current_date))
-            current_date += timedelta(days=1)
-
-        # Fetch all concurrently with semaphore for rate limiting
         semaphore = asyncio.Semaphore(20)  # Max concurrent requests
 
         async def fetch_one(url: str) -> pl.DataFrame | None | Exception:
@@ -1430,8 +1385,7 @@ class BinancePublicProvider(BaseProvider):
 
         results = await _gather_or_cancel([fetch_one(url) for url in urls])
 
-        # Collect results in order; a file that cannot be fetched fails the call.
-        all_data: list[pl.DataFrame] = [first_df]
+        all_data: list[pl.DataFrame] = []
         for url, result in zip(urls, results):
             if isinstance(result, Exception):
                 file, reason = url.rsplit("/", 1)[-1], _failure_reason(result)
@@ -1479,8 +1433,9 @@ class BinancePublicProvider(BaseProvider):
             end=end,
         )
 
-        # Use daily async fetching (more efficient for async)
-        all_data = await self._fetch_daily_data_async(symbol, interval, start_dt, end_dt)
+        # The listing is a few small synchronous requests; the downloads run concurrently.
+        urls = await asyncio.to_thread(self._kline_file_urls, symbol, interval, start_dt, end_dt)
+        all_data = await self._download_files_async(symbol, urls)
 
         if not all_data:
             logger.info(f"No data found for {symbol} in requested range")
@@ -1507,7 +1462,7 @@ class BinancePublicProvider(BaseProvider):
     ) -> pl.DataFrame:
         """Async fetch OHLCV data for a symbol.
 
-        Uses concurrent HTTP requests for independent daily files.
+        Plans files from the bucket listing, then downloads them concurrently.
 
         Args:
             symbol: Symbol to fetch (e.g., "BTCUSDT")
