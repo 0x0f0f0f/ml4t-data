@@ -13,8 +13,8 @@ import httpx
 import polars as pl
 import structlog
 
-from ml4t.data.core.exceptions import DataValidationError, SymbolNotFoundError
-from ml4t.data.providers.base import BaseProvider
+from ml4t.data.core.exceptions import DataValidationError, NetworkError, SymbolNotFoundError
+from ml4t.data.providers.base import BaseProvider, provider_retry
 
 logger = structlog.get_logger()
 
@@ -469,19 +469,14 @@ class BinancePublicProvider(BaseProvider):
 
         while current_date <= end_dt:
             url = self._build_url(symbol, interval, current_date)
-
-            try:
-                df = self._download_and_parse_zip(url)
-                if df is not None and not df.is_empty():
-                    all_data.append(df)
-                    not_found_count = 0
-                else:
-                    not_found_count += 1
-                    if not_found_count > 7:
-                        break
-
-            except Exception as e:
-                logger.warning(f"Failed to download {current_date}: {e}")
+            df = self._download_file(symbol, url)
+            if df is not None and not df.is_empty():
+                all_data.append(df)
+                not_found_count = 0
+            else:
+                not_found_count += 1
+                if not_found_count > 7:
+                    break
 
             current_date += timedelta(days=1)
 
@@ -524,34 +519,46 @@ class BinancePublicProvider(BaseProvider):
         for year, month in months:
             url = self._build_monthly_url(symbol, interval, year, month)
 
-            try:
-                df = self._download_and_parse_zip(url)
-                if df is not None and not df.is_empty():
-                    all_data.append(df)
-                    not_found_count = 0
+            df = self._download_file(symbol, url)
+            if df is not None and not df.is_empty():
+                all_data.append(df)
+                not_found_count = 0
+            else:
+                not_found_count += 1
+                # Fall back to daily files for this month
+                month_start = datetime(year, month, 1, tzinfo=UTC)
+                if month == 12:
+                    month_end = datetime(year + 1, 1, 1, tzinfo=UTC) - timedelta(days=1)
                 else:
-                    not_found_count += 1
-                    # Fall back to daily files for this month
-                    month_start = datetime(year, month, 1, tzinfo=UTC)
-                    if month == 12:
-                        month_end = datetime(year + 1, 1, 1, tzinfo=UTC) - timedelta(days=1)
-                    else:
-                        month_end = datetime(year, month + 1, 1, tzinfo=UTC) - timedelta(days=1)
+                    month_end = datetime(year, month + 1, 1, tzinfo=UTC) - timedelta(days=1)
 
-                    # Clip to requested range
-                    fetch_start = max(month_start, start_dt)
-                    fetch_end = min(month_end, end_dt)
+                # Clip to requested range
+                fetch_start = max(month_start, start_dt)
+                fetch_end = min(month_end, end_dt)
 
-                    daily_data = self._fetch_daily_data(symbol, interval, fetch_start, fetch_end)
-                    all_data.extend(daily_data)
-
-            except Exception as e:
-                logger.warning(f"Failed to download {year}-{month:02d}: {e}")
+                daily_data = self._fetch_daily_data(symbol, interval, fetch_start, fetch_end)
+                all_data.extend(daily_data)
 
             # Rate limit between requests
             self._acquire_rate_limit()
 
         return all_data
+
+    @provider_retry
+    def _download_file(self, symbol: str, url: str) -> pl.DataFrame | None:
+        """Download one archive file under the shared retry policy.
+
+        A file that does not exist (HTTP 404) is ``None``. Any other failure is an error:
+        skipping the file would hand back the symbol with a hole nobody asked about.
+        """
+        try:
+            return self._download_and_parse_zip(url)
+        except Exception as exc:
+            file, reason = url.rsplit("/", 1)[-1], _failure_reason(exc)
+            logger.warning("Failed to download", symbol=symbol, file=file, reason=reason)
+            raise NetworkError(
+                provider=self.name, message=f"Failed to download {file}: {reason}"
+            ) from exc
 
     def fetch_metrics(
         self,
@@ -1405,45 +1412,35 @@ class BinancePublicProvider(BaseProvider):
             return []
 
         first_date, first_df = first_available
-        urls: list[tuple[datetime, str]] = []
+        urls: list[str] = []
         current_date = first_date + timedelta(days=1)
         while current_date <= end_dt:
-            url = self._build_url(symbol, interval, current_date)
-            urls.append((current_date, url))
+            urls.append(self._build_url(symbol, interval, current_date))
             current_date += timedelta(days=1)
 
         # Fetch all concurrently with semaphore for rate limiting
         semaphore = asyncio.Semaphore(20)  # Max concurrent requests
 
-        async def fetch_one(
-            date: datetime, url: str
-        ) -> tuple[datetime, pl.DataFrame | None] | tuple[datetime, Exception]:
+        async def fetch_one(url: str) -> pl.DataFrame | None | Exception:
             async with semaphore:
                 try:
-                    df = await self._download_and_parse_zip_async(url)
-                    return (date, df)
+                    return await self._download_and_parse_zip_async(url)
                 except Exception as exc:
-                    # Carry the date out with the failure; without it the warning
-                    # cannot say which day of the window was missing.
-                    return (date, exc)
+                    return exc
 
-        tasks = [fetch_one(date, url) for date, url in urls]
-        results = await _gather_or_cancel(tasks)
+        results = await _gather_or_cancel([fetch_one(url) for url in urls])
 
-        # Collect successful results in order
+        # Collect results in order; a file that cannot be fetched fails the call.
         all_data: list[pl.DataFrame] = [first_df]
-        for date, result in results:
+        for url, result in zip(urls, results):
             if isinstance(result, Exception):
-                logger.warning(
-                    "Failed to download",
-                    symbol=symbol,
-                    date=date.date().isoformat(),
-                    reason=_failure_reason(result),
-                )
-                continue
-            df = result
-            if df is not None and not df.is_empty():
-                all_data.append(df)
+                file, reason = url.rsplit("/", 1)[-1], _failure_reason(result)
+                logger.warning("Failed to download", symbol=symbol, file=file, reason=reason)
+                raise NetworkError(
+                    provider=self.name, message=f"Failed to download {file}: {reason}"
+                ) from result
+            if result is not None and not result.is_empty():
+                all_data.append(result)
 
         return all_data
 

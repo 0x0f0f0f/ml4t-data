@@ -40,6 +40,11 @@ Data is downloaded from [data.binance.vision](https://data.binance.vision), Bina
 - No geo-restrictions
 - Monthly/daily zip files
 
+A kline file whose download fails, other than one that does not exist (HTTP 404), is logged as
+`Failed to download` with the file name and reason. The synchronous path retries it under the
+shared retry policy; a file that still cannot be fetched fails the request with `NetworkError`,
+because skipping it would return the symbol with a silent gap.
+
 ---
 
 ## Supported Frequencies

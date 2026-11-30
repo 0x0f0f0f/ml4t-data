@@ -14,7 +14,7 @@ import httpx
 import polars as pl
 import pytest
 
-from ml4t.data.core.exceptions import DataValidationError
+from ml4t.data.core.exceptions import DataValidationError, NetworkError
 from ml4t.data.providers.binance_public import BinancePublicProvider, _failure_reason
 
 
@@ -283,7 +283,7 @@ class TestAsyncDownloadFailuresAreLegible:
     def test_a_whitespace_only_message_does_not_produce_a_dangling_colon(self) -> None:
         assert _failure_reason(RuntimeError("   ")) == "RuntimeError"
 
-    def test_the_daily_async_path_logs_the_date_and_the_reason(self, capsys) -> None:
+    def test_the_daily_async_path_logs_the_file_and_the_reason(self, capsys) -> None:
         """The regression: a bare exception used to render as `Failed to download:`."""
         import asyncio
 
@@ -299,20 +299,90 @@ class TestAsyncDownloadFailuresAreLegible:
             patch.object(provider, "_download_and_parse_zip_async", side_effect=explode),
             patch.object(provider, "_find_first_available_date_async", side_effect=first_available),
         ):
-            asyncio.run(
-                provider._fetch_daily_data_async(
-                    "BTCUSDT",
-                    "1h",
-                    datetime(2024, 1, 1, tzinfo=UTC),
-                    datetime(2024, 1, 3, tzinfo=UTC),
+            with pytest.raises(NetworkError, match="BTCUSDT-1h-2024-01-02.zip: TimeoutError"):
+                asyncio.run(
+                    provider._fetch_daily_data_async(
+                        "BTCUSDT",
+                        "1h",
+                        datetime(2024, 1, 1, tzinfo=UTC),
+                        datetime(2024, 1, 3, tzinfo=UTC),
+                    )
                 )
-            )
 
         # structlog's console renderer colours the fields, so drop the escapes first.
         rendered = re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out)
         assert "Failed to download" in rendered
-        assert "date=2024-01-02" in rendered
+        assert "file=BTCUSDT-1h-2024-01-02.zip" in rendered
         assert "symbol=BTCUSDT" in rendered
         assert "reason=TimeoutError" in rendered
         # The defect: a subject-less, reason-less line.
         assert "Failed to download:" not in rendered
+
+
+class TestFileThatCannotBeDownloaded:
+    """A file that exists but cannot be fetched fails the call instead of leaving a hole."""
+
+    @pytest.fixture(autouse=True)
+    def _no_retry_sleep(self):
+        with patch.object(BinancePublicProvider._download_file.retry, "sleep", MagicMock()):
+            yield
+
+    @staticmethod
+    def _bars(url: str) -> pl.DataFrame:
+        """One bar at the start of the day or month the file covers."""
+        label = url.removesuffix(".zip").rsplit("-1h-", 1)[1]
+        start = datetime.fromisoformat(label if len(label) == 10 else f"{label}-01")
+        return pl.DataFrame(
+            {
+                "timestamp": [start.replace(tzinfo=UTC)],
+                "open": [1.0],
+                "high": [1.0],
+                "low": [1.0],
+                "close": [1.0],
+                "volume": [1.0],
+            }
+        )
+
+    def test_a_month_that_cannot_be_downloaded_fails_the_call(self) -> None:
+        provider = BinancePublicProvider()
+        attempts: list[str] = []
+
+        def download(url: str) -> pl.DataFrame:
+            attempts.append(url)
+            if url.endswith("-2024-02.zip"):
+                raise httpx.ReadTimeout("The read operation timed out")
+            return self._bars(url)
+
+        with patch.object(provider, "_download_and_parse_zip", side_effect=download):
+            with pytest.raises(NetworkError, match="BTCUSDT-1h-2024-02.zip: ReadTimeout"):
+                provider._fetch_and_transform_data("BTCUSDT", "2024-01-01", "2024-03-31", "hourly")
+
+        assert sum(url.endswith("-2024-02.zip") for url in attempts) == 3
+
+    def test_a_day_that_cannot_be_downloaded_fails_the_call(self) -> None:
+        provider = BinancePublicProvider()
+
+        def download(url: str) -> pl.DataFrame:
+            if url.endswith("-2024-01-03.zip"):
+                raise httpx.ConnectError("Connection reset by peer")
+            return self._bars(url)
+
+        with patch.object(provider, "_download_and_parse_zip", side_effect=download):
+            with pytest.raises(NetworkError, match="BTCUSDT-1h-2024-01-03.zip: ConnectError"):
+                provider._fetch_and_transform_data("BTCUSDT", "2024-01-01", "2024-01-05", "hourly")
+
+    def test_a_passing_failure_is_retried_and_the_file_kept(self) -> None:
+        provider = BinancePublicProvider()
+        failures = iter([httpx.ReadTimeout("The read operation timed out")])
+
+        def download(url: str) -> pl.DataFrame:
+            if url.endswith("-2024-02.zip") and (error := next(failures, None)) is not None:
+                raise error
+            return self._bars(url)
+
+        with patch.object(provider, "_download_and_parse_zip", side_effect=download):
+            df = provider._fetch_and_transform_data("BTCUSDT", "2024-01-01", "2024-03-31", "hourly")
+
+        assert df["timestamp"].to_list() == [
+            datetime(2024, month, 1, tzinfo=UTC) for month in (1, 2, 3)
+        ]
