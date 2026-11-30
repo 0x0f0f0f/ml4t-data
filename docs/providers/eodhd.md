@@ -61,12 +61,30 @@ for current coverage.
 
 ## Supported Frequencies
 
-| Frequency | Availability | Tier Required |
-|-----------|--------------|---------------|
-| `daily` | ✅ | Free |
-| `weekly` | ✅ | Free |
-| `monthly` | ✅ | Free |
-| `1m`, `5m`, `1h` | ✅ | A plan with intraday access |
+| Frequency | Endpoint | Prices | Tier Required |
+|-----------|----------|--------|---------------|
+| `daily`, `weekly`, `monthly` | End-of-day | Adjusted for splits and dividends | Free |
+| `minute`, `5minute`, `hourly` (also `1m`, `5m`, `1h`) | Intraday | Raw | A plan with intraday access |
+
+---
+
+## Intraday Bars
+
+```python
+df = provider.fetch_ohlcv("SAP.XETRA", "2020-10-01", "2024-12-31", frequency="5minute")
+```
+
+- A request to the intraday endpoint may span 120 days of 1-minute bars, 600 days of 5-minute
+  bars or 7,200 days of hourly bars. The provider splits a longer range into adjoining requests.
+  Each request costs five API calls of the daily allowance, whatever it returns.
+- `start` and `end` are inclusive UTC dates. Bars are stamped in UTC at their start.
+- Prices are as traded: the service does not adjust intraday bars for later splits or dividends,
+  while daily bars from this provider are adjusted. Do not join the two without the adjustment.
+- The service pads bars without a trade with null prices; the provider drops them.
+- The service states that 5-minute and hourly bars start in October 2020, and 1-minute bars of US
+  stocks in 2004. A range before the first bar returns no rows and still costs its API calls.
+- When the daily allowance is spent the service answers HTTP 402 until midnight GMT. The provider
+  raises `NetworkError` naming the limit and does not retry.
 
 ---
 
@@ -104,7 +122,6 @@ Get your API key at [eodhd.com/register](https://eodhd.com/register).
 | Feature | Tier Required | Priority |
 |---------|---------------|----------|
 | Fundamentals | Paid endpoint access | HIGH |
-| Intraday data | Paid endpoint access | MEDIUM |
 | Options (Marketplace) | Marketplace access | HIGH |
 | Earnings data | Included | MEDIUM |
 | Insider transactions | Included | LOW |
