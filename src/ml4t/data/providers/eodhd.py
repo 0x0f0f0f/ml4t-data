@@ -1,12 +1,17 @@
 """EODHD provider for authenticated equity market data.
 
 Account plans determine endpoint access, request quotas, and historical depth. Symbols use the
-``SYMBOL.EXCHANGE`` format.
+``SYMBOL.EXCHANGE`` format. Daily, weekly and monthly bars come from the end-of-day endpoint,
+adjusted for splits and dividends; 1-minute, 5-minute and hourly bars come from the intraday
+endpoint, raw.
 """
 
+import asyncio
 import os
+from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
+import httpx
 import polars as pl
 import structlog
 
@@ -41,6 +46,9 @@ class EODHDProvider(AsyncSessionMixin, BaseProvider):
     ``DEFAULT_RATE_LIMIT`` is a conservative client pacing value. Account quotas still apply.
     """
 
+    # A full intraday window can take over 20 seconds to arrive.
+    DEFAULT_TIMEOUT: ClassVar[float] = 120.0
+
     # Conservative client-side request pace; account quotas still apply.
     DEFAULT_RATE_LIMIT: ClassVar[tuple[int, float]] = (10, 1.0)
 
@@ -56,6 +64,21 @@ class EODHDProvider(AsyncSessionMixin, BaseProvider):
         "1M": "m",
         "month": "m",
     }
+
+    # Intraday endpoint: interval code per frequency, and the longest range in days one
+    # request may span. "1m" is one minute here; monthly bars are "monthly" or "month".
+    INTRADAY_INTERVALS: ClassVar[dict[str, str]] = {
+        "minute": "1m",
+        "1m": "1m",
+        "1minute": "1m",
+        "5minute": "5m",
+        "5m": "5m",
+        "hourly": "1h",
+        "hour": "1h",
+        "1h": "1h",
+        "1hour": "1h",
+    }
+    INTRADAY_MAX_DAYS: ClassVar[dict[str, int]] = {"1m": 120, "5m": 600, "1h": 7200}
 
     FINANCIAL_STATEMENT_SECTION_MAP: ClassVar[dict[StatementType, str]] = {
         "income": "Income_Statement",
@@ -119,13 +142,19 @@ class EODHDProvider(AsyncSessionMixin, BaseProvider):
         """Fetch raw data from EODHD API."""
         exchange_code = exchange or self.default_exchange
 
+        interval = self.INTRADAY_INTERVALS.get(frequency.lower())
+        if interval:
+            return self._fetch_intraday(
+                self._format_symbol(symbol, exchange_code), start, end, interval
+            )
+
         # Map frequency to EODHD period
         period = self.FREQUENCY_MAP.get(frequency.lower())
         if not period:
             raise DataValidationError(
                 provider="eodhd",
                 message=f"Unsupported frequency '{frequency}'. "
-                f"Supported: {list(self.FREQUENCY_MAP.keys())}",
+                f"Supported: {[*self.FREQUENCY_MAP, *self.INTRADAY_INTERVALS]}",
                 field="frequency",
                 value=frequency,
             )
@@ -211,12 +240,107 @@ class EODHDProvider(AsyncSessionMixin, BaseProvider):
         except Exception as err:
             raise NetworkError(provider="eodhd", message=f"Request failed: {endpoint}") from err
 
+    @staticmethod
+    def _intraday_bounds(start: str, end: str) -> tuple[int, int]:
+        """Return the Unix seconds of an inclusive range of UTC dates or datetimes.
+
+        An end given as a date covers that whole day.
+        """
+        first = datetime.fromisoformat(start)
+        last = datetime.fromisoformat(end)
+        if len(end) == 10:
+            last += timedelta(days=1, seconds=-1)
+        first, last = (
+            bound if bound.tzinfo else bound.replace(tzinfo=UTC) for bound in (first, last)
+        )
+        return int(first.timestamp()), int(last.timestamp())
+
+    def _fetch_intraday(
+        self, formatted_symbol: str, start: str, end: str, interval: str
+    ) -> list[dict[str, Any]]:
+        """Fetch intraday bars, one request per window the endpoint accepts.
+
+        A request may span ``INTRADAY_MAX_DAYS`` days. A window without bars answers with an
+        empty list, so a range without bars returns no rows: the update workflow reads an empty
+        frame as "no new data", which is what a delisted symbol has.
+        """
+        first, last = self._intraday_bounds(start, end)
+        step = self.INTRADAY_MAX_DAYS[interval] * 86_400
+        endpoint = f"{self.base_url}/intraday/{formatted_symbol}"
+        rows: list[dict[str, Any]] = []
+        while first <= last:
+            window_end = min(first + step - 1, last)
+            response = self._request(
+                endpoint,
+                resource=formatted_symbol,
+                params={
+                    "api_token": self.api_key,
+                    "fmt": "json",
+                    "interval": interval,
+                    "from": first,
+                    "to": window_end,
+                },
+            )
+            try:
+                data = response.json()
+            except ValueError as err:
+                raise DataValidationError(
+                    provider="eodhd", message=f"Malformed JSON response for {formatted_symbol}"
+                ) from err
+            if not isinstance(data, list):
+                raise ProviderError(provider="eodhd", message=f"API error: {data}")
+            rows.extend(data)
+            first = window_end + 1
+        return rows
+
+    def _classify_error_response(self, response: httpx.Response) -> Exception | None:
+        """Name the EODHD refusals that the shared classification reports as plain HTTP errors."""
+        if response.status_code in (401, 403):
+            return AuthenticationError(
+                provider="eodhd", message="Invalid API key or unauthorized access"
+            )
+        if response.status_code == 402:
+            # The day's API calls are spent; a retry seconds later meets the same refusal.
+            return NetworkError(
+                provider="eodhd",
+                message="Daily API call limit exhausted (HTTP 402); it resets at midnight GMT",
+                retryable=False,
+            )
+        return None
+
     def _transform_data(self, raw_data: list[dict[str, Any]], symbol: str) -> pl.DataFrame:
         """Transform raw API response to Polars DataFrame."""
         if not raw_data:
             return self._create_empty_dataframe()
 
         try:
+            if "timestamp" in raw_data[0]:
+                # Intraday rows: Unix seconds of the bar's start and raw prices. The endpoint
+                # pads bars without a trade with null prices.
+                prices = ("open", "high", "low", "close")
+                numeric = (*prices, "volume")
+                return (
+                    pl.DataFrame(
+                        {
+                            column: [row.get(column) for row in raw_data]
+                            for column in ("timestamp", *numeric)
+                        },
+                        schema={"timestamp": pl.Int64, **dict.fromkeys(numeric, pl.Float64)},
+                        strict=False,
+                    )
+                    .drop_nulls(["timestamp", *prices])
+                    .with_columns(
+                        pl.from_epoch("timestamp", time_unit="s")
+                        .cast(pl.Datetime("us"))
+                        .dt.replace_time_zone("UTC"),
+                        pl.col("volume").fill_null(0.0),
+                        pl.lit(symbol.upper()).alias("symbol"),
+                    )
+                    .unique(subset="timestamp", keep="last")
+                    .sort("timestamp")
+                    .select(["timestamp", "symbol", "open", "high", "low", "close", "volume"])
+                )
+
             df = pl.DataFrame(raw_data)
 
             # Convert date to datetime
@@ -271,9 +395,10 @@ class EODHDProvider(AsyncSessionMixin, BaseProvider):
 
         Args:
             symbol: Stock symbol (e.g., "AAPL")
-            start: Start date (YYYY-MM-DD)
-            end: End date (YYYY-MM-DD)
-            frequency: Data frequency (daily, weekly, monthly)
+            start: Start date (YYYY-MM-DD), inclusive
+            end: End date (YYYY-MM-DD), inclusive
+            frequency: Data frequency: daily, weekly, monthly (adjusted for splits and
+                dividends), or minute, 5minute, hourly (raw, stamped in UTC at the bar's start)
             exchange: Exchange code (e.g., "US", "LSE", "FRA")
 
         Returns:
@@ -560,6 +685,12 @@ class EODHDProvider(AsyncSessionMixin, BaseProvider):
             async with EODHDProvider(api_key="key") as provider:
                 df = await provider.fetch_ohlcv_async("AAPL", "2024-01-01", "2024-06-30")
         """
+        if frequency.lower() in self.INTRADAY_INTERVALS:
+            # Intraday ranges take several requests; the synchronous path owns their retries.
+            return await asyncio.to_thread(
+                self.fetch_ohlcv, symbol, start, end, frequency, exchange
+            )
+
         exchange_code = exchange or self.default_exchange
         if "." in symbol:
             formatted_symbol = symbol.upper()

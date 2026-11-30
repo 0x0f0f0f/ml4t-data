@@ -1,5 +1,6 @@
 """Tests for EODHD provider module."""
 
+from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -523,3 +524,135 @@ class TestIntegration:
         assert "close" in df.columns
         assert "symbol" in df.columns
         assert df["symbol"][0] == "AAPL"
+
+
+class TestIntraday:
+    """Tests for minute, 5-minute and hourly bars from the intraday endpoint."""
+
+    @pytest.fixture
+    def provider(self):
+        """Create provider instance."""
+        return EODHDProvider(api_key="test_key")
+
+    @staticmethod
+    def _response(rows, status_code=200):
+        response = MagicMock()
+        response.status_code = status_code
+        response.json.return_value = rows
+        return response
+
+    @staticmethod
+    def _bar(timestamp, close=10.0):
+        return {
+            "timestamp": timestamp,
+            "gmtoffset": 0,
+            "datetime": "unused",
+            "open": close,
+            "high": close + 1,
+            "low": close - 1,
+            "close": close,
+            "volume": 100,
+        }
+
+    def _windows(self, provider, start, end, frequency):
+        """Fetch a range answered with one bar per request; return the frame and the requests."""
+
+        def answer(*_args, **kwargs):
+            return self._response([self._bar(kwargs["params"]["from"])])
+
+        with patch.object(provider.session, "get", side_effect=answer) as mock_get:
+            with patch.object(provider.rate_limiter, "acquire"):
+                df = provider.fetch_ohlcv("SAP.XETRA", start, end, frequency)
+        return df, mock_get.call_args_list
+
+    def test_five_minute_range_is_requested_in_windows_of_under_600_days(self, provider):
+        """A long range becomes adjoining requests, each within the endpoint's limit."""
+        df, calls = self._windows(provider, "2020-10-01", "2024-01-31", "5minute")
+
+        windows = [(call.kwargs["params"]["from"], call.kwargs["params"]["to"]) for call in calls]
+        assert len(windows) == 3
+        assert windows[0][0] == 1_601_510_400  # 2020-10-01 00:00:00 UTC
+        assert windows[-1][1] == 1_706_745_599  # 2024-01-31 23:59:59 UTC
+        assert all(last - first < 600 * 86_400 for first, last in windows)
+        assert all(later[0] == earlier[1] + 1 for earlier, later in zip(windows, windows[1:]))
+        assert all(call.args[0].endswith("/intraday/SAP.XETRA") for call in calls)
+        assert {call.kwargs["params"]["interval"] for call in calls} == {"5m"}
+        assert len(df) == 3
+
+    @pytest.mark.parametrize(
+        ("frequency", "interval", "requests"),
+        [("hourly", "1h", 1), ("minute", "1m", 4)],
+    )
+    def test_frequency_sets_the_interval_and_its_window(
+        self, provider, frequency, interval, requests
+    ):
+        """A year is one hourly request and four 1-minute requests of 120 days."""
+        _, calls = self._windows(provider, "2023-01-01", "2023-12-31", frequency)
+
+        assert len(calls) == requests
+        assert {call.kwargs["params"]["interval"] for call in calls} == {interval}
+
+    def test_bars_keep_raw_prices_at_their_utc_start_and_padding_is_dropped(self, provider):
+        """Rows arrive unordered, with integer prices and null rows for bars without a trade."""
+        rows = [
+            self._bar(1_700_058_900, close=11.0),
+            {
+                "timestamp": 1_700_058_600,
+                "gmtoffset": 0,
+                "datetime": "2023-11-15 14:30:00",
+                "open": 187,
+                "high": 188.7,
+                "low": 187,
+                "close": 188.15,
+                "volume": 11861855,
+            },
+            dict.fromkeys(("open", "high", "low", "close", "volume"), None)
+            | {"timestamp": 1_700_059_200, "gmtoffset": 0, "datetime": "2023-11-15 14:40:00"},
+        ]
+
+        with patch.object(provider.session, "get", return_value=self._response(rows)):
+            with patch.object(provider.rate_limiter, "acquire"):
+                df = provider.fetch_ohlcv("aapl.us", "2023-11-15", "2023-11-15", "5m")
+
+        assert df.columns == ["timestamp", "symbol", "open", "high", "low", "close", "volume"]
+        assert str(df.schema["timestamp"]) == "Datetime(time_unit='us', time_zone='UTC')"
+        assert df["timestamp"].to_list() == [
+            datetime(2023, 11, 15, 14, 30, tzinfo=UTC),
+            datetime(2023, 11, 15, 14, 35, tzinfo=UTC),
+        ]
+        assert df["symbol"].unique().to_list() == ["AAPL.US"]
+        assert df["open"].to_list() == [187.0, 11.0]
+        assert df["close"].to_list() == [188.15, 11.0]
+        assert df["volume"].to_list() == [11861855.0, 100.0]
+
+    def test_range_without_a_bar_returns_an_empty_frame(self, provider):
+        """An update of a delisted symbol finds no bars; that is an answer, not a failure."""
+        with patch.object(provider.session, "get", return_value=self._response([])) as mock_get:
+            with patch.object(provider.rate_limiter, "acquire"):
+                df = provider.fetch_ohlcv("AAPL.US", "2019-01-01", "2020-08-01", "5m")
+
+        assert df.is_empty()
+        assert df.columns == ["timestamp", "symbol", "open", "high", "low", "close", "volume"]
+        assert mock_get.call_count == 1
+
+    def test_spent_daily_quota_fails_once_and_says_why(self, provider):
+        """HTTP 402 lasts until midnight GMT, so it is not retried."""
+        refusal = self._response([], status_code=402)
+
+        with patch.object(provider.session, "get", return_value=refusal) as mock_get:
+            with patch.object(provider.rate_limiter, "acquire"):
+                with pytest.raises(NetworkError, match="Daily API call limit"):
+                    provider.fetch_ohlcv("AAPL.US", "2024-01-01", "2024-01-31", "5m")
+
+        assert mock_get.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_async_fetch_returns_intraday_bars(self, provider):
+        """The async entry point serves intraday frequencies too."""
+        response = self._response([self._bar(1_700_058_600)])
+
+        with patch.object(provider.session, "get", return_value=response):
+            with patch.object(provider.rate_limiter, "acquire"):
+                df = await provider.fetch_ohlcv_async("AAPL.US", "2023-11-15", "2023-11-15", "5m")
+
+        assert df["timestamp"].to_list() == [datetime(2023, 11, 15, 14, 30, tzinfo=UTC)]
